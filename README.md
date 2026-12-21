@@ -1,6 +1,9 @@
 # WhatsApp Archive
-A private, read-only wrapper around [wa-crypt-tools](https://github.com/ElDavoo/wa-crypt-tools) (decrypts)
-and [WhatsApp Chat Exporter](https://github.com/KnugiHK/WhatsApp-Chat-Exporter) (builds the chat pages).
+WhatsApp Archive is a self-hosted Progressive Web App (PWA) for browsing and searching your Android WhatsApp backups on your own server. 
+
+Its interface has a look and feel similar to WhatsApp: a two-pane layout like WhatsApp Desktop on a computer, and a single-screen layout like the mobile app on a phone. You can read your chats, search messages, view and download shared media, and manage and merge multiple backups, all in a read-only archive. 
+
+It runs in Docker and uses [wa-crypt-tools](https://github.com/ElDavoo/wa-crypt-tools) to decrypt backups and [WhatsApp Chat Exporter](https://github.com/KnugiHK/WhatsApp-Chat-Exporter) to extract chats and media.
 
 ## 1. Back up on Android
 WhatsApp > Settings > Chats > Chat backup > End-to-end encrypted backup.
@@ -61,3 +64,4 @@ This app is a wrapper around the work of others. Thank you to the authors and co
 - [Flask](https://github.com/pallets/flask) and [Gunicorn](https://github.com/benoitc/gunicorn), which run the web server.
 
 Each project remains under its own license. This project is not affiliated with WhatsApp or Meta.
+
