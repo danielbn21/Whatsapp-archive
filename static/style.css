@@ -45,3 +45,5 @@ body.viewer #viewer{display:flex;position:fixed;inset:0;z-index:3;background:#00
 .flag{background:var(--tonal);border-radius:8px;padding:8px 12px}
 #back{display:none}
 @media(max-width:800px){aside{width:100%}main{display:none}body.open aside{display:none}body.open main{display:flex}#back{display:block}body.info main{display:none}body.info #info{width:100%}}
+details ul{margin:4px 0;padding-inline-start:20px}summary{cursor:pointer;font-weight:600}
+body.login{align-items:center;justify-content:center;background:var(--bar)}.login .card{width:min(360px,92vw);padding:28px}.login img{margin:auto}

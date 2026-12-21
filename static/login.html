@@ -1,0 +1,25 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Sign in to WhatsApp Archive</title>
+<link rel="manifest" href="/static/manifest.json">
+<link rel="stylesheet" href="/static/style.css">
+<body class="login">
+<form class="card" id="f">
+<img src="/static/icon-192.png" width="72" height="72" alt="">
+<h2>Sign in to WhatsApp Archive</h2>
+<input id="u" placeholder="Username" aria-label="Username" autocomplete="username" autocapitalize="none" required>
+<input id="p" type="password" placeholder="Password" aria-label="Password" autocomplete="current-password" required>
+<button class="btn">Sign in</button>
+<small id="e" role="alert"></small>
+</form>
+<script>
+try{if(localStorage.theme)document.documentElement.dataset.theme=localStorage.theme}catch{}
+f.onsubmit=async ev=>{
+  ev.preventDefault();
+  try{
+    const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({user:u.value,password:p.value})});
+    if(r.ok)return location='/';
+    e.textContent=(await r.json()).error;
+  }catch{e.textContent='Cannot reach the server.'}
+};
+</script>

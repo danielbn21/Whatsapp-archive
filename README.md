@@ -52,3 +52,12 @@ Press Re-import to rebuild the pages.
 Export your contacts from Google Contacts as a `.vcf` file and save it as
 `data/import/<backup>/contacts.vcf`, then press Re-import. Numbers saved without
 a country code are treated as +972.
+
+## Acknowledgements
+This app is a wrapper around the work of others. Thank you to the authors and contributors of:
+
+- [wa-crypt-tools](https://github.com/ElDavoo/wa-crypt-tools) by ElDavoo, which decrypts the WhatsApp backups.
+- [WhatsApp Chat Exporter](https://github.com/KnugiHK/WhatsApp-Chat-Exporter) by KnugiHK, which reads the decrypted databases and extracts chats and media.
+- [Flask](https://github.com/pallets/flask) and [Gunicorn](https://github.com/benoitc/gunicorn), which run the web server.
+
+Each project remains under its own license. This project is not affiliated with WhatsApp or Meta.

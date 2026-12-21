@@ -2,11 +2,12 @@ const $=id=>document.getElementById(id);
 const el=(t,text,cls)=>{const e=document.createElement(t);if(text)e.textContent=text;if(cls)e.className=cls;return e};
 const node=(t,cls,...kids)=>{const e=el(t,null,cls);e.append(...kids.filter(Boolean));return e};
 const btn=(text,fn,cls='btn')=>{const b=el('button',text,cls);b.onclick=fn;return b};
-const api=async(u,o)=>{const r=await fetch(u,o),d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Server error '+r.status);return d};
+const api=async(u,o)=>{const r=await fetch(u,o),d=await r.json().catch(()=>({}));if(r.status===401&&!u.startsWith('/api/login'))location='/login';if(!r.ok)throw Error(d.error||'Server error '+r.status);return d};
 const post=(u,body)=>api(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
 let backups=[],prefs={},backup,chats=[],chat,groups=false,hits=[],at=0,busy=false,end={},timer,poll,seq=0,tab='Backups';
 const keys={},picked=new Set();
 const sel={db:null,contacts:[],media:[]};
+let users=[];
 let upName='',upNote='',uploading=false,shown=[],pos=0;
 const base=()=>'/api/'+encodeURIComponent(backup);
 const mediaUrl=f=>'/media/'+encodeURIComponent(backup)+'/'+f.split('/').map(encodeURIComponent).join('/');
@@ -23,8 +24,9 @@ function row(c,sub,ts,click){
 }
 async function load(){
   [backups,prefs]=await Promise.all([api('/api/backups'),api('/api/settings')]);
+  users=prefs.admin?await api('/api/users'):[];
   const ready=backups.filter(b=>b.ready);
-  const next=(ready.find(b=>b.name===prefs.active)||ready[0])?.name;
+  const next=(ready.find(b=>b.name===prefs.active)||ready.find(b=>!b.owner))?.name;
   if(next!==backup){backup=next;chat=null;$('msgs').replaceChildren();$('who').hidden=$('find').hidden=true}
   chats=backup?await api(base()+'/chats'):[];
   if(backup)show();else $('list').replaceChildren(el('p','No imported backup yet. Open Settings to import one.','pad'));
@@ -203,7 +205,7 @@ function uploadCard(){
   };
   const slot=(title,chosen,...buttons)=>node('div','',el('b',title),el('div',chosen||'Nothing chosen','pad'),node('div','actions',...buttons));
   const go=btn('Upload',upload);
-  const ready=()=>go.disabled=uploading||!upName.trim()||!(sel.db||backups.some(b=>b.name===upName.trim()&&!b.merged));
+  const ready=()=>go.disabled=uploading||!upName.trim()||!(sel.db||backups.some(b=>b.label===upName.trim()&&!b.owner&&!b.merged));
   const name=field('Backup name, for example phone-december','text',upName);name.oninput=()=>{upName=name.value;ready()};ready();
   const note=el('div',upNote,'flag');note.id='upnote';note.hidden=!upNote&&!uploading;
   const zipped=sel.media[0]?.[0]==='media.zip';
@@ -221,7 +223,7 @@ async function act(fn){try{await fn();await load()}catch(e){alert(e.message)}set
 function backupCard(b){
   const m=b.merged,running=b.status&&!b.status.startsWith('Failed');
   const key=field('64-digit key','password',keys[b.name]||'');key.oninput=()=>keys[b.name]=key.value;
-  return card(el('h2',b.name),
+  return card(el('h2',b.label+(b.owner?' ('+b.owner+')':'')),
     b.ready&&choice('radio','Use as active archive',b.name===backup,()=>act(()=>post('/api/active',{name:b.name}))),
     b.ready&&choice('checkbox','Select for merge',picked.has(b.name),on=>on?picked.add(b.name):picked.delete(b.name)),
     b.status&&el('div',b.status,'flag'),
@@ -231,12 +233,32 @@ function backupCard(b){
     node('div','actions',
       !m&&!running&&btn(b.ready?'Re-import':'Import',()=>act(()=>post('/api/import',{name:b.name,key:key.value}))),
       m&&!m.verified&&btn('Mark verified',()=>act(()=>post('/api/verify',{name:b.name}))),
-      !running&&b.name!==backup&&btn('Delete',()=>confirm('Permanently delete “'+b.name+'”, including its original files and media?')&&act(()=>post('/api/delete',{name:b.name})),'btn tonal')));
+      !running&&b.name!==backup&&btn('Delete',()=>confirm('Permanently delete “'+b.label+'”, including its original files and media?')&&act(()=>post('/api/delete',{name:b.name})),'btn tonal')));
+}
+function helpCard(){
+  const step=(title,...lines)=>node('div','',el('b',title),node('ul','',...lines.map(t=>el('li',t))));
+  const d=node('details','card',el('summary','Help: how to get your WhatsApp backup (Android)'),
+    step('1. Create the .crypt15 backup','In WhatsApp open Settings, Chats, Chat backup, End-to-end encrypted backup.','Choose the 64-digit key, not a password. Save the key somewhere safe.','Tap Back up. You need msgstore.db.crypt15; older .crypt14 files do not work.'),
+    step('2. Find the files on your phone','Folder: Android/media/com.whatsapp/WhatsApp','Messages: Databases/msgstore.db.crypt15','Contacts (optional): Backups/wa.db.crypt15','Photos, videos, voice notes and documents: the Media folder','Copy them to a computer by USB cable if your phone browser cannot select them.'),
+    step('3. Upload and import','Upload them below, or copy them by hand into '+prefs.folder+'/<backup name>/ keeping the folder names.','Enter the 64-digit key and tap Import. The key is not saved.'),
+    step('Contact names (optional)','You can also export Google Contacts as a .vcf file named contacts.vcf.','Numbers saved without a country code are treated as +972.'));
+  return d;
+}
+function userCards(){
+  const name=field('New username'),pw=field('Password (8+ characters)','password');let isAdmin=false;
+  return [card(el('h2','Add user'),name,pw,choice('checkbox','Administrator (can see all backups)',false,v=>isAdmin=v),
+      node('div','actions',btn('Create user',()=>act(()=>post('/api/users',{name:name.value,password:pw.value,admin:isAdmin}))))),
+    ...users.map(u=>{
+      const next=field('New password for '+u.name,'password'),url='/api/users/'+encodeURIComponent(u.id);
+      return card(el('h2',u.name),el('small',u.role==='admin'?'Administrator':'User'),next,node('div','actions',
+        btn('Reset password',()=>act(async()=>{await post(url+'/password',{password:next.value});alert('Password reset for '+u.name)}),'btn tonal'),
+        u.id!=='main'&&btn('Delete user',()=>confirm('Delete the account “'+u.name+'”? Its backup files stay on the server.')&&act(()=>post(url+'/delete',{})),'btn tonal')));
+    })];
 }
 const pages={
   Backups(){
     const name=field('Name for the merged backup');
-    return [uploadCard(),el('p','Files copied into data/import by hand appear after Refresh.'),btn('Refresh',()=>act(()=>{}),'btn tonal'),el('p',''),
+    return [helpCard(),uploadCard(),el('p','Files copied into data/import by hand appear after Refresh.'),btn('Refresh',()=>act(()=>{}),'btn tonal'),el('p',''),
       ...backups.map(backupCard),
       card(el('h2','Merge backups'),el('small','Select two or more backups of the same phone above. Duplicates are removed and originals are kept.'),name,
         node('div','actions',btn('Merge selected',()=>act(()=>post('/api/merge',{name:name.value,sources:[...picked]})))))];
@@ -248,7 +270,7 @@ const pages={
   Account(){
     const user=field('Username','text',prefs.user),cur=field('Current password','password'),next=field('New password (8+ characters)','password');
     return [card(el('h2','Login'),user,cur,next,node('div','actions',btn('Save login',async()=>{
-      try{await post('/api/password',{user:user.value,current:cur.value,password:next.value});location.reload()}catch(e){alert(e.message)}})))];
+      try{await post('/api/password',{user:user.value,current:cur.value,password:next.value});location.reload()}catch(e){alert(e.message)}}),btn('Log out',async()=>{await post('/api/logout',{});location='/login'},'btn tonal'))),...(prefs.admin?userCards():[])];
   }
 };
 function settings(){
