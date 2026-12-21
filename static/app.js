@@ -155,24 +155,54 @@ function place(f){
   const i=('/'+path).indexOf('/Media/');return i<0?null:path.slice(i);
 }
 const progress=text=>{upNote=text;const e=$('upnote');if(e)e.textContent=text};
+let upFrac=0,upXhr=null,renaming={};
+const size=n=>n>1e9?(n/1e9).toFixed(2)+' GB':(n/1e6).toFixed(1)+' MB';
+function bar(frac){ // null means waiting on the server
+  upFrac=frac;const e=$('upbar');if(!e)return;
+  if(frac===null)e.removeAttribute('value');else e.value=frac;
+}
+function send(url,file,onBytes){
+  return new Promise((done,fail)=>{
+    const x=upXhr=new XMLHttpRequest();x.open('PUT',url);
+    x.upload.onprogress=e=>onBytes(e.loaded);
+    x.onload=()=>{
+      if(x.status===401)location='/login';
+      if(x.status<300)return done();
+      let text='Server error '+x.status;try{text=JSON.parse(x.responseText).error||text}catch{}
+      fail(Error(text));
+    };
+    x.onerror=()=>fail(Error('Connection lost'));x.onabort=()=>fail(Error('Cancelled'));
+    x.send(file);
+  });
+}
 async function upload(){
   const name=upName.trim(),url='/api/upload/'+encodeURIComponent(name);
-  uploading=true;settings();
+  uploading=true;upFrac=0;progress('Preparing…');settings();
+  let clock;
   try{
     const have=await api(url);
     if(!sel.db&&!have['Databases/msgstore.db.crypt15'])throw Error('Choose the database file first');
-    const todo=[...sel.contacts.map(f=>[place(f),f]),...sel.media];
-    if(sel.db)todo.push(['Databases/msgstore.db.crypt15',sel.db]); // last, so a half upload is not listed
-    let n=0;
+    const all=[...sel.contacts.map(f=>[place(f),f]),...sel.media];
+    if(sel.db)all.push(['Databases/msgstore.db.crypt15',sel.db]); // last, so a half upload is not listed
+    const todo=all.filter(([p,f])=>!(p.startsWith('Media/')&&have[p]===f.size));
+    const total=todo.reduce((s,x)=>s+x[1].size,0)||1,start=Date.now();
+    let sent=0,now=0,n=0,last=start,waiting=false;
+    const report=()=>{
+      const bytes=sent+now,idle=Math.round((Date.now()-last)/1000);
+      bar(waiting?null:bytes/total);
+      progress('File '+n+' of '+todo.length+', '+Math.floor(100*bytes/total)+'%, '+size(bytes)+' of '+size(total)+', '+size(bytes/Math.max(1,(Date.now()-start)/1000))+'/s. '+
+        (waiting?'Waiting for the server ('+idle+' s). Unpacking a zip can take a while.':idle>30?'No data sent for '+idle+' s. It may be stuck: cancel and try again.':'Keep this page open.'));
+    };
+    clock=setInterval(report,1000);
     for(const [path,f] of todo){
-      progress('Uploading '+(++n)+' of '+todo.length+(path==='media.zip'?' (the zip is unpacked after it arrives)':'')+'. Keep this page open.');
-      if(path.startsWith('Media/')&&have[path]===f.size)continue;
-      await api(url+'/'+path.split('/').map(encodeURIComponent).join('/'),{method:'PUT',body:f});
+      n++;now=0;waiting=false;last=Date.now();
+      await send(url+'/'+path.split('/').map(encodeURIComponent).join('/'),f,loaded=>{if(loaded>now)last=Date.now();now=loaded;waiting=loaded>=f.size});
+      sent+=f.size;now=0;
     }
-    sel.db=null;sel.contacts=[];sel.media=[];
-    progress('Uploaded to “'+name+'”. Enter its 64-digit key below to import.');
-  }catch(e){progress('Upload stopped: '+e.message+'. Your choices are kept, so you can try again.')}
-  uploading=false;await act(()=>{});
+    bar(1);sel.db=null;sel.contacts=[];sel.media=[];
+    progress('Upload complete: “'+name+'”. Enter its 64-digit key below and tap Import.');
+  }catch(e){bar(upFrac||0);progress('Upload stopped: '+e.message+'. Your choices are kept, so you can try again.')}
+  clearInterval(clock);uploading=false;upXhr=null;await act(()=>{});
 }
 function chooseDb(files){
   const f=files[0];
@@ -207,6 +237,7 @@ function uploadCard(){
   const go=btn('Upload',upload);
   const ready=()=>go.disabled=uploading||!upName.trim()||!(sel.db||backups.some(b=>b.label===upName.trim()&&!b.owner&&!b.merged));
   const name=field('Backup name, for example phone-december','text',upName);name.oninput=()=>{upName=name.value;ready()};ready();
+  const meter=el('progress');meter.id='upbar';meter.max=1;if(upFrac!==null)meter.value=upFrac;meter.hidden=!upNote&&!uploading;
   const note=el('div',upNote,'flag');note.id='upnote';note.hidden=!upNote&&!uploading;
   const zipped=sel.media[0]?.[0]==='media.zip';
   return card(el('h2','Upload a backup'),name,
@@ -214,7 +245,7 @@ function uploadCard(){
     slot('2. Contacts (optional): wa.db.crypt15 or contacts.vcf',sel.contacts.map(f=>f.name).join(', '),pick('Choose contacts',chooseContacts,false)),
     slot('3. Media (optional)',zipped?sel.media[0][1].name:sel.media.length&&sel.media.length+' files',pick('Choose Media folder',chooseMedia,true),pick('Choose Media zip',chooseMedia,false,false)),
     el('small','Have the whole WhatsApp folder? This fills all three at once.'),
-    node('div','actions',pick('Choose WhatsApp folder',chooseAll,true),go),note);
+    node('div','actions',pick('Choose WhatsApp folder',chooseAll,true),go,uploading&&btn('Cancel upload',()=>upXhr?.abort(),'btn tonal')),meter,note);
 }
 const card=(...k)=>node('div','card',...k);
 const field=(ph,type='text',value='')=>{const i=el('input');i.placeholder=ph;i.type=type;i.value=value;i.setAttribute('aria-label',ph);return i};
@@ -224,7 +255,8 @@ function backupCard(b){
   const m=b.merged,running=b.status&&!b.status.startsWith('Failed');
   const key=field('64-digit key','password',keys[b.name]||'');key.oninput=()=>keys[b.name]=key.value;
   return card(el('h2',b.label+(b.owner?' ('+b.owner+')':'')),
-    b.ready&&choice('radio','Use as active archive',b.name===backup,()=>act(()=>post('/api/active',{name:b.name}))),
+    b.name===backup&&el('div','✓ Main archive (under review)','flag'),
+    !b.ready&&el('small','Import it before it can be the main archive.'),
     b.ready&&choice('checkbox','Select for merge',picked.has(b.name),on=>on?picked.add(b.name):picked.delete(b.name)),
     b.status&&el('div',b.status,'flag'),
     b.into&&el('div','Merged into “'+b.into+'”. Safe to delete.','flag'),
@@ -233,7 +265,16 @@ function backupCard(b){
     node('div','actions',
       !m&&!running&&btn(b.ready?'Re-import':'Import',()=>act(()=>post('/api/import',{name:b.name,key:key.value}))),
       m&&!m.verified&&btn('Mark verified',()=>act(()=>post('/api/verify',{name:b.name}))),
-      !running&&b.name!==backup&&btn('Delete',()=>confirm('Permanently delete “'+b.label+'”, including its original files and media?')&&act(()=>post('/api/delete',{name:b.name})),'btn tonal')));
+      b.ready&&b.name!==backup&&btn('Set as main',()=>act(()=>post('/api/active',{name:b.name}))),
+      !running&&!uploading&&btn('Rename',()=>{renaming={id:b.name,value:b.label};settings()},'btn tonal'),
+      !running&&!uploading&&btn('Delete',()=>confirm('Permanently delete “'+b.label+'”, including its original files and media?')&&act(()=>post('/api/delete',{name:b.name})),'btn tonal')),
+    renaming.id===b.name&&renameBox(b));
+}
+function renameBox(b){
+  const input=field('New name','text',renaming.value);input.oninput=()=>renaming.value=input.value;
+  return node('div','actions',input,
+    btn('Save name',()=>act(async()=>{await post('/api/rename',{name:b.name,to:input.value});renaming={};picked.delete(b.name);delete keys[b.name]})),
+    btn('Cancel',()=>{renaming={};settings()},'btn tonal'));
 }
 function helpCard(){
   const step=(title,...lines)=>node('div','',el('b',title),node('ul','',...lines.map(t=>el('li',t))));

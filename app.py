@@ -421,12 +421,45 @@ def verify():
     (lib_dir(name) / "merged.json").write_text(json.dumps(m | {"verified": True}))
     return jsonify(ok=True)
 
+def busy():
+    return any(not s.startswith("Failed") for s in status.values())
+
+def relabel(uid, old, new):
+    """Point merge records and everyone's main archive at the new name (None: deleted)."""
+    for f in (root(uid) / "library").glob("*/merged.json"):
+        m = json.loads(f.read_text())
+        m["sources"] = [(new or old + " (deleted)") if s == old else s for s in m["sources"]]
+        f.write_text(json.dumps(m))
+    for i, u in conf()["users"].items():
+        if u.get("active") == f"{uid}:{old}":
+            update(i, active=new and f"{uid}:{new}")
+
+@app.post("/api/rename")
+def rename():
+    b = request.get_json()
+    name = own(b.get("name", ""))
+    uid, old = name.split(":", 1)
+    new = b.get("to", "").strip()
+    target = f"{uid}:{new}"
+    if busy():
+        return jsonify(error="Wait for the running task to finish."), 400
+    if not re.fullmatch(r"(?!\.)[\w .-]{1,60}", new) or in_dir(target).exists() or lib_dir(target).exists():
+        return jsonify(error="Choose an unused name: letters, numbers, spaces, dots or dashes."), 400
+    with LOCK:
+        for path in (in_dir, lib_dir):
+            if path(name).exists(): path(name).rename(path(target))
+        status.pop(name, None)
+        relabel(uid, old, new)
+    return jsonify(ok=True)
+
 @app.post("/api/delete")
 def delete():
     name = own(request.get_json()["name"])
-    if name == g.user.get("active") or any(not s.startswith("Failed") for s in status.values()):
-        return jsonify(error="Can't delete the active backup, or while a task is running."), 400
-    for path in (in_dir(name), lib_dir(name)):
-        shutil.rmtree(path, ignore_errors=True)
-    status.pop(name, None)
+    if busy():
+        return jsonify(error="Wait for the running task to finish."), 400
+    with LOCK:
+        for path in (in_dir(name), lib_dir(name)):
+            shutil.rmtree(path, ignore_errors=True)
+        status.pop(name, None)
+        relabel(*name.split(":", 1), None)
     return jsonify(ok=True)
