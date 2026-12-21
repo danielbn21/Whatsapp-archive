@@ -1,47 +1,73 @@
 const $=id=>document.getElementById(id);
 const el=(t,text,cls)=>{const e=document.createElement(t);if(text)e.textContent=text;if(cls)e.className=cls;return e};
+const node=(t,cls,...kids)=>{const e=el(t,null,cls);e.append(...kids.filter(Boolean));return e};
+const btn=(text,fn,cls='btn')=>{const b=el('button',text,cls);b.onclick=fn;return b};
 const api=async(u,o)=>{const r=await fetch(u,o),d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Server error '+r.status);return d};
-let backups=[],backup,chats=[],chat,groups=false,hits=[],at=0,busy=false,end={},timer,seq=0;
+const post=(u,body)=>api(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+let backups=[],prefs={},backup,chats=[],chat,groups=false,hits=[],at=0,busy=false,end={},timer,poll,seq=0,tab='Backups';
+const keys={},picked=new Set();
+const sel={db:null,contacts:[],media:[]};
+let upName='',upNote='',uploading=false,shown=[],pos=0;
 const base=()=>'/api/'+encodeURIComponent(backup);
+const mediaUrl=f=>'/media/'+encodeURIComponent(backup)+'/'+f.split('/').map(encodeURIComponent).join('/');
 const day=t=>new Date(t*1000).toLocaleDateString([], {dateStyle:'medium'});
 const time=t=>new Date(t*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
-
-async function load(){
-  clearTimeout(timer);backups=await api('/api/backups');
-  $('backup').replaceChildren(...backups.map(b=>new Option(b.name,b.name)));
-  if(backups.some(b=>b.name===backup))$('backup').value=backup;
-  backup=$('backup').value;
-  const b=backups.find(b=>b.name===backup);
-  if(!b)return $('list').replaceChildren(el('p','No backups found in data/import. See the README.'));
-  if(!b.ready)return manage();
-  chats=await api(base()+'/chats');show();
-}
-function manage(){
-  clearTimeout(timer);
-  const b=backups.find(b=>b.name===backup);if(!b)return;
-  const key=el('input',null,'wide'),go=el('button',b.ready?'Re-import':'Import'),note=el('p',b.status);
-  key.type='password';key.placeholder='64-digit key';
-  const running=b.status&&!b.status.startsWith('Failed');
-  go.onclick=async()=>{try{await api('/api/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:backup,key:key.value})});backups=await api('/api/backups');manage()}catch(e){note.textContent=e.message}};
-  $('list').replaceChildren(...(running?[note]:[key,go,note]));
-  if(running)timer=setTimeout(async()=>{backups=await api('/api/backups');backups.find(x=>x.name===backup)?.status?manage():load()},4000);
-}
+const has=c=>document.body.classList.contains(c);
+const layer=c=>{document.body.classList.add(c);history.pushState(c,'')};
+onpopstate=()=>{const c=['viewer','settings','info','open'].find(has);if(c)document.body.classList.remove(c)};
+const avatar=c=>el('div',c.grp?'👥':[...c.name][0],'av');
+function label(name,sub){const n=el('b',name),s=el('small',sub);n.dir=s.dir='auto';return node('div','grow',n,s)}
 function row(c,sub,ts,click){
-  const r=el('div',null,'row'+(c.id===chat?.id?' on':'')),body=el('div'),name=el('b',c.name),s=el('small',sub);
-  name.dir=s.dir='auto';body.append(name,s,el('small',day(ts)));
-  r.append(el('div',c.grp?'👥':[...c.name][0],'av'),body);r.onclick=click;return r;
+  const r=btn('',click,'row'+(c.id===chat?.id?' on':''));
+  r.append(avatar(c),label(c.name,sub),el('small',day(ts)));return r;
+}
+async function load(){
+  [backups,prefs]=await Promise.all([api('/api/backups'),api('/api/settings')]);
+  const ready=backups.filter(b=>b.ready);
+  const next=(ready.find(b=>b.name===prefs.active)||ready[0])?.name;
+  if(next!==backup){backup=next;chat=null;$('msgs').replaceChildren();$('who').hidden=$('find').hidden=true}
+  chats=backup?await api(base()+'/chats'):[];
+  if(backup)show();else $('list').replaceChildren(el('p','No imported backup yet. Open Settings to import one.','pad'));
 }
 async function show(){
   const mine=++seq,q=$('q').value.trim().toLowerCase(),digits=q.replace(/\D/g,'').replace(/^0/,'');
   const pool=chats.filter(c=>!groups||c.grp);
-  const found=pool.filter(c=>!q||c.name.toLowerCase().includes(q)||(digits.length>2&&c.phone.includes(digits)));
-  const items=found.map(c=>row(c,c.last,c.ts,()=>open_(c)));
+  const items=pool.filter(c=>!q||c.name.toLowerCase().includes(q)||(digits.length>2&&c.phone.includes(digits))).map(c=>row(c,c.last,c.ts,()=>open_(c)));
   if(q.length>1){
     const ids=new Map(pool.map(c=>[c.id,c]));
     const msgs=(await api(base()+'/search?q='+encodeURIComponent(q))).filter(m=>ids.has(m.chat));
-    if(msgs.length)items.push(el('p','Messages'),...msgs.map(m=>row(ids.get(m.chat),m.text,m.ts,()=>open_(ids.get(m.chat),m.n))));
+    if(msgs.length)items.push(el('p','Messages','pad'),...msgs.map(m=>row(ids.get(m.chat),m.text,m.ts,()=>open_(ids.get(m.chat),m.n))));
   }
-  if(mine===seq)$('list').replaceChildren(...(items.length?items:[el('p','No matches')]));
+  if(mine===seq)$('list').replaceChildren(...(items.length?items:[el('p','No matches','pad')]));
+}
+function head(){
+  $('who').hidden=$('find').hidden=false;
+  $('who').replaceChildren(avatar(chat),label(chat.name,chat.grp?'Tap for group info':'Tap for contact info'));
+  if(has('info'))info();
+}
+async function info(){
+  const c=chat,d=await api(base()+'/info/'+c.id);if(c!==chat)return;
+  const kind=f=>(f.mime||'').split('/')[0];
+  const link=(f,child)=>{const a=node('a','',child);a.href=mediaUrl(f.file);a.target='_blank';return a};
+  const body=el('div');
+  const views={
+    Media:()=>{
+      const media=d.files.filter(f=>['image','video'].includes(kind(f)));
+      const seen=new IntersectionObserver(found=>{for(const e of found)if(e.isIntersecting){e.target.src=e.target.dataset.src;seen.unobserve(e.target)}},{rootMargin:'200px'});
+      return node('div','grid',...media.map((f,i)=>{
+        const m=el(kind(f)==='image'?'img':'video');m.dataset.src=mediaUrl(f.file);m.preload='metadata';m.muted=true;seen.observe(m);
+        const t=btn('',()=>view(media,i),'tile '+kind(f));t.setAttribute('aria-label','Open '+f.file.split('/').pop());t.append(m);return t;
+      }));
+    },
+    Docs:()=>node('div','',...d.files.filter(f=>!['image','video'].includes(kind(f))).map(f=>{const a=link(f,f.file.split('/').pop());a.className='pad';a.download='';return a})),
+    Links:()=>node('div','',...d.links.flatMap(m=>(m.text.match(/https?:\/\/\S+/g)||[]).map(u=>{const a=el('a',u,'pad');a.href=u;a.target='_blank';a.rel='noreferrer';return a}))),
+    ...(c.grp&&{Members:()=>node('div','',...d.members.map(m=>el('div',m,'pad')))})
+  };
+  const tabs=node('div','tabs',...Object.keys(views).map(k=>btn(k,e=>{for(const b of tabs.children)b.classList.toggle('on',b===e.target);const v=views[k]();body.replaceChildren(v.children.length?v:el('p','Nothing here','pad'))},'')));
+  const name=el('h2',c.name);name.dir='auto';
+  $('info').replaceChildren(node('header','',btn('✕',()=>history.back(),'icon'),el('h2',c.grp?'Group info':'Contact info')),
+    node('div','scroll',node('div','hero',avatar(c),name,el('small',(c.grp?'':'+'+c.phone+', ')+d.total+' messages')),tabs,body));
+  tabs.firstChild.click();
 }
 function bubble(m){
   if(m.meta)return wrap(m,el('div',m.text||'System message','m sys'));
@@ -51,8 +77,8 @@ function bubble(m){
   if(m.file){
     const kind=(m.mime||'').split('/')[0],tag={image:'img',video:'video',audio:'audio'}[kind]||'a';
     const f=el(tag,tag==='a'?m.file.split('/').pop():null);
-    const url='/media/'+encodeURIComponent(backup)+'/'+m.file.split('/').map(encodeURIComponent).join('/');
-    if(tag==='a'){f.href=url;f.download=''}else{f.src=url;f.loading='lazy';if(tag!=='img'){f.controls=true;f.preload='metadata'}else f.onclick=()=>open(url)}
+    const url=mediaUrl(m.file);
+    if(tag==='a'){f.href=url;f.download=''}else{f.src=url;f.loading='lazy';if(tag!=='img'){f.controls=true;f.preload='metadata'}else f.onclick=()=>view([m],0)}
     b.append(f);
   }
   if(m.text){const t=el('div',m.text,'text');t.dir='auto';b.append(t)}
@@ -68,9 +94,9 @@ function dates(){
   }
 }
 async function open_(c,n){
-  if(!document.body.classList.contains('open'))history.pushState(1,'');
-  if(chat?.id!==c.id){$('cq').value='';hits=[];$('count').textContent='';$('prev').hidden=$('next').hidden=true}
-  chat=c;document.body.classList.add('open');$('title').textContent=c.name;$('cq').hidden=false;
+  if(!has('open'))layer('open');else if(has('info')&&innerWidth<=800)history.back();
+  if(chat?.id!==c.id){$('cq').value='';hits=[];$('count').textContent='';}
+  chat=c;head();show();
   busy=true;
   const found=await api(base()+'/chat/'+c.id+(n?'?around='+n:''));
   const box=$('msgs');box.replaceChildren(...found.map(bubble));dates();
@@ -99,15 +125,147 @@ function jump(i){
 $('cq').onchange=async()=>{
   const q=$('cq').value.trim();
   hits=q?await api(base()+'/search?chat='+chat.id+'&q='+encodeURIComponent(q)):[];
-  $('prev').hidden=$('next').hidden=!hits.length;$('count').textContent=q&&!hits.length?'No matches':'';
+  $('count').textContent=q&&!hits.length?'No matches':'';
   jump(0);
 };
 $('prev').onclick=()=>jump(at+1);$('next').onclick=()=>jump(at-1);
+function view(list,i){
+  shown=list;pos=i;if(!has('viewer'))layer('viewer');
+  const f=list[i],url=mediaUrl(f.file),video=(f.mime||'').startsWith('video');
+  const m=el(video?'video':'img');m.src=url;if(video)m.controls=m.autoplay=true;
+  const save=el('a','Download','btn');save.href=url;save.download=f.file.split('/').pop();
+  const step=(d,text,name)=>{const b=btn(text,()=>view(shown,pos+d),'icon');b.disabled=!shown[pos+d];b.setAttribute('aria-label',name);return b};
+  $('viewer').replaceChildren(node('header','',btn('✕',()=>history.back(),'icon'),el('span',(i+1)+' of '+list.length,'grow'),save),
+    node('div','stage',step(-1,'‹','Previous'),m,step(1,'›','Next')));
+}
+addEventListener('keydown',e=>{
+  if(!has('viewer'))return;
+  if(e.key==='Escape')history.back();
+  const d={ArrowLeft:-1,ArrowRight:1}[e.key];if(d&&shown[pos+d])view(shown,pos+d);
+});
+new MutationObserver(()=>{if(!has('viewer'))$('viewer').replaceChildren()}).observe(document.body,{attributeFilter:['class']});
+// Find the WhatsApp parts wherever they sit inside the chosen folder
+function place(f){
+  const path=f.webkitRelativePath||f.name;
+  if(f.name==='msgstore.db.crypt15')return 'Databases/'+f.name;
+  if(f.name==='wa.db.crypt15')return 'Backups/'+f.name;
+  if(f.name==='contacts.vcf')return f.name;
+  const i=('/'+path).indexOf('/Media/');return i<0?null:path.slice(i);
+}
+const progress=text=>{upNote=text;const e=$('upnote');if(e)e.textContent=text};
+async function upload(){
+  const name=upName.trim(),url='/api/upload/'+encodeURIComponent(name);
+  uploading=true;settings();
+  try{
+    const have=await api(url);
+    if(!sel.db&&!have['Databases/msgstore.db.crypt15'])throw Error('Choose the database file first');
+    const todo=[...sel.contacts.map(f=>[place(f),f]),...sel.media];
+    if(sel.db)todo.push(['Databases/msgstore.db.crypt15',sel.db]); // last, so a half upload is not listed
+    let n=0;
+    for(const [path,f] of todo){
+      progress('Uploading '+(++n)+' of '+todo.length+(path==='media.zip'?' (the zip is unpacked after it arrives)':'')+'. Keep this page open.');
+      if(path.startsWith('Media/')&&have[path]===f.size)continue;
+      await api(url+'/'+path.split('/').map(encodeURIComponent).join('/'),{method:'PUT',body:f});
+    }
+    sel.db=null;sel.contacts=[];sel.media=[];
+    progress('Uploaded to “'+name+'”. Enter its 64-digit key below to import.');
+  }catch(e){progress('Upload stopped: '+e.message+'. Your choices are kept, so you can try again.')}
+  uploading=false;await act(()=>{});
+}
+function chooseDb(files){
+  const f=files[0];
+  if(!f.name.endsWith('.crypt15')||f.name.startsWith('wa.db'))return alert('Choose the msgstore .crypt15 file.');
+  sel.db=f;
+}
+function chooseContacts(files){
+  const found=files.filter(place).filter(f=>['wa.db.crypt15','contacts.vcf'].includes(f.name));
+  if(!found.length)return alert('Choose wa.db.crypt15 or contacts.vcf.');
+  sel.contacts=found;
+}
+function chooseMedia(files){
+  if(files.length===1&&files[0].name.toLowerCase().endsWith('.zip'))return sel.media=[['media.zip',files[0]]];
+  const found=files.map(f=>[place(f),f]).filter(x=>x[0]?.startsWith('Media/'));
+  if(!found.length)return alert('Choose the Media folder, or a .zip of it.');
+  sel.media=found;
+}
+function chooseAll(files){
+  const db=files.find(f=>f.name==='msgstore.db.crypt15'),contacts=files.filter(f=>['wa.db.crypt15','contacts.vcf'].includes(f.name));
+  const media=files.map(f=>[place(f),f]).filter(x=>x[0]?.startsWith('Media/'));
+  if(!db)return alert('No msgstore.db.crypt15 found in that folder.');
+  sel.db=db;sel.contacts=contacts;sel.media=media;
+}
+onbeforeunload=e=>{if(uploading)e.preventDefault()};
+function uploadCard(){
+  const pick=(text,done,folder,multiple=true)=>{
+    const input=el('input');input.type='file';input.multiple=multiple;input.webkitdirectory=folder;input.hidden=true;
+    input.onchange=()=>{if(input.files.length){done([...input.files]);settings()}};
+    const b=btn(text,()=>input.click(),'btn tonal');b.disabled=uploading;return node('span','',b,input);
+  };
+  const slot=(title,chosen,...buttons)=>node('div','',el('b',title),el('div',chosen||'Nothing chosen','pad'),node('div','actions',...buttons));
+  const go=btn('Upload',upload);
+  const ready=()=>go.disabled=uploading||!upName.trim()||!(sel.db||backups.some(b=>b.name===upName.trim()&&!b.merged));
+  const name=field('Backup name, for example phone-december','text',upName);name.oninput=()=>{upName=name.value;ready()};ready();
+  const note=el('div',upNote,'flag');note.id='upnote';note.hidden=!upNote&&!uploading;
+  const zipped=sel.media[0]?.[0]==='media.zip';
+  return card(el('h2','Upload a backup'),name,
+    slot('1. Message database (required)',sel.db?.name,pick('Choose database',chooseDb,false,false)),
+    slot('2. Contacts (optional): wa.db.crypt15 or contacts.vcf',sel.contacts.map(f=>f.name).join(', '),pick('Choose contacts',chooseContacts,false)),
+    slot('3. Media (optional)',zipped?sel.media[0][1].name:sel.media.length&&sel.media.length+' files',pick('Choose Media folder',chooseMedia,true),pick('Choose Media zip',chooseMedia,false,false)),
+    el('small','Have the whole WhatsApp folder? This fills all three at once.'),
+    node('div','actions',pick('Choose WhatsApp folder',chooseAll,true),go),note);
+}
+const card=(...k)=>node('div','card',...k);
+const field=(ph,type='text',value='')=>{const i=el('input');i.placeholder=ph;i.type=type;i.value=value;i.setAttribute('aria-label',ph);return i};
+const choice=(type,text,checked,fn)=>{const i=field(text,type);i.checked=checked;i.name=type;i.onchange=()=>fn(i.checked);return node('label','',i,text)};
+async function act(fn){try{await fn();await load()}catch(e){alert(e.message)}settings()}
+function backupCard(b){
+  const m=b.merged,running=b.status&&!b.status.startsWith('Failed');
+  const key=field('64-digit key','password',keys[b.name]||'');key.oninput=()=>keys[b.name]=key.value;
+  return card(el('h2',b.name),
+    b.ready&&choice('radio','Use as active archive',b.name===backup,()=>act(()=>post('/api/active',{name:b.name}))),
+    b.ready&&choice('checkbox','Select for merge',picked.has(b.name),on=>on?picked.add(b.name):picked.delete(b.name)),
+    b.status&&el('div',b.status,'flag'),
+    b.into&&el('div','Merged into “'+b.into+'”. Safe to delete.','flag'),
+    m&&el('div','Merged from '+m.sources.join(', ')+'. '+m.total+' unique messages from '+m.read+' read. '+(m.verified?'Verified.':'Browse it, then mark it verified.'),'flag'),
+    !m&&!running&&key,
+    node('div','actions',
+      !m&&!running&&btn(b.ready?'Re-import':'Import',()=>act(()=>post('/api/import',{name:b.name,key:key.value}))),
+      m&&!m.verified&&btn('Mark verified',()=>act(()=>post('/api/verify',{name:b.name}))),
+      !running&&b.name!==backup&&btn('Delete',()=>confirm('Permanently delete “'+b.name+'”, including its original files and media?')&&act(()=>post('/api/delete',{name:b.name})),'btn tonal')));
+}
+const pages={
+  Backups(){
+    const name=field('Name for the merged backup');
+    return [uploadCard(),el('p','Files copied into data/import by hand appear after Refresh.'),btn('Refresh',()=>act(()=>{}),'btn tonal'),el('p',''),
+      ...backups.map(backupCard),
+      card(el('h2','Merge backups'),el('small','Select two or more backups of the same phone above. Duplicates are removed and originals are kept.'),name,
+        node('div','actions',btn('Merge selected',()=>act(()=>post('/api/merge',{name:name.value,sources:[...picked]})))))];
+  },
+  Appearance(){
+    const now=document.documentElement.dataset.theme||'system';
+    return [card(el('h2','Theme'),...['system','light','dark'].map(t=>choice('radio',t[0].toUpperCase()+t.slice(1),t===now,()=>theme(t))))];
+  },
+  Account(){
+    const user=field('Username','text',prefs.user),cur=field('Current password','password'),next=field('New password (8+ characters)','password');
+    return [card(el('h2','Login'),user,cur,next,node('div','actions',btn('Save login',async()=>{
+      try{await post('/api/password',{user:user.value,current:cur.value,password:next.value});location.reload()}catch(e){alert(e.message)}})))];
+  }
+};
+function settings(){
+  clearTimeout(poll);if(!has('settings'))return;
+  const old=$('settings').querySelector('.scroll')?.scrollTop;
+  const box=node('div','scroll',node('div','page',...pages[tab]()));
+  $('settings').replaceChildren(node('header','',btn('←',()=>history.back(),'icon'),el('h1','Settings')),
+    node('nav','tabs',...Object.keys(pages).map(k=>btn(k,()=>{tab=k;settings()},k===tab?'on':''))),box);
+  box.scrollTop=old||0;
+  if(backups.some(b=>b.status&&!b.status.startsWith('Failed')))poll=setTimeout(()=>act(()=>{}),4000);
+}
+function theme(t){document.documentElement.dataset.theme=t;try{localStorage.theme=t}catch{}}
+try{theme(localStorage.theme||'system')}catch{}
+$('gear').onclick=()=>{layer('settings');act(()=>{})};
+$('who').onclick=()=>{if(!has('info'))layer('info');info()};
 $('q').oninput=()=>{clearTimeout(timer);timer=setTimeout(show,300)};
 for(const id of ['all','groups'])$(id).onclick=()=>{groups=id==='groups';$('all').classList.toggle('on',!groups);$('groups').classList.toggle('on',groups);show()};
-$('backup').onchange=()=>{backup=$('backup').value;chat=null;$('msgs').replaceChildren();load()};
-$('manage').onclick=manage;
 $('back').onclick=()=>history.back();
-onpopstate=()=>document.body.classList.remove('open');
 navigator.serviceWorker?.register('/sw.js');
 load();
