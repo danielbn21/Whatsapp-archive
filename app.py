@@ -1,5 +1,5 @@
 """Thin wrapper: wa-crypt-tools decrypts, WhatsApp Chat Exporter renders."""
-import hmac, html, json, os, re, shutil, sqlite3, subprocess, threading
+import hmac, html, json, os, re, shutil, sqlite3, subprocess, threading, zipfile
 from pathlib import Path
 from functools import lru_cache
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -115,6 +115,57 @@ def backups():
     into = {src: n for n in sorted(names) if (m := merged(n)) and m["verified"] for src in m["sources"]}
     return jsonify([{"name": n, "ready": (LIB / n / "view.db").is_file(), "status": status.get(n, ""),
                      "merged": merged(n), "into": into.get(n)} for n in sorted(names)])
+
+def upload_folder(name):
+    if not re.fullmatch(r"(?!\.)[\w .-]{1,60}", name) or merged(name):
+        abort(400, "bad name")
+    return IMPORT / name
+
+@app.get("/api/upload/<name>")
+def uploaded(name):
+    root = upload_folder(name)
+    return jsonify({f.relative_to(root).as_posix(): f.stat().st_size for f in root.rglob("*") if f.is_file()})
+
+def unzip_media(archive, root):
+    count = 0
+    with zipfile.ZipFile(archive) as z:
+        for item in z.infolist():
+            parts = item.filename.split("/")
+            if "Media" in parts: parts = parts[parts.index("Media"):]
+            elif parts[0].startswith("WhatsApp "): parts = ["Media", *parts]
+            else: continue
+            if item.is_dir() or "\\" in item.filename or any(p in ("", ".", "..") for p in parts): continue
+            dest = root.joinpath(*parts)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            part = dest.with_name(dest.name + ".part")  # replacing leaves merged copies untouched
+            with z.open(item) as src, part.open("wb") as out:
+                shutil.copyfileobj(src, out)
+            part.replace(dest)
+            count += 1
+    return count
+
+# PUT cannot be sent cross-site without permission, which protects the saved login
+@app.put("/api/upload/<name>/<path:file>")
+def upload(name, file):
+    allowed = file in ("media.zip", "Databases/msgstore.db.crypt15", "Backups/wa.db.crypt15", "contacts.vcf") or file.startswith("Media/")
+    if not allowed or "\\" in file or any(p in ("", ".", "..") for p in file.split("/")):
+        abort(400)
+    dest = upload_folder(name) / file
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    with part.open("wb") as f:
+        shutil.copyfileobj(request.stream, f, 1 << 20)
+    part.replace(dest)
+    if file == "media.zip":
+        try:
+            count = unzip_media(dest, dest.parent)
+        except Exception:
+            return jsonify(error="Could not unpack the zip. Check the file and free disk space."), 400
+        finally:
+            dest.unlink(missing_ok=True)
+        if not count:
+            return jsonify(error="The zip has no Media folder or WhatsApp media folders."), 400
+    return jsonify(ok=True)
 
 @app.post("/api/import")
 def start():
