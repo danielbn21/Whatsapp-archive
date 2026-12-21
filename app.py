@@ -1,24 +1,42 @@
 """Thin wrapper: wa-crypt-tools decrypts, WhatsApp Chat Exporter renders."""
 import hmac, html, json, os, re, shutil, sqlite3, subprocess, threading
 from pathlib import Path
+from functools import lru_cache
+from werkzeug.security import check_password_hash, generate_password_hash
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 
 IMPORT, LIB = Path("/data/import"), Path("/data/library")
 PASSWORD = os.environ["APP_PASSWORD"]
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 status = {}  # backup name -> progress or error text
+CONF = Path("/data/settings.json")
+def conf(): return json.loads(CONF.read_text()) if CONF.is_file() else {}
+def save(**new):
+    tmp = CONF.with_suffix(".tmp")
+    tmp.write_text(json.dumps(conf() | new)); tmp.replace(CONF)
+
+checked = lru_cache(32)(check_password_hash)  # hashing on every media request is slow
+def valid(user, password):
+    c = conf()
+    if "hash" in c: return user == c["user"] and checked(c["hash"], password)
+    return hmac.compare_digest(password.encode(), PASSWORD.encode())
+
 @app.before_request
 def auth():
     if request.path == "/static/manifest.json" or request.path.startswith("/static/icon-"):
         return
     a = request.authorization
-    if not a or not hmac.compare_digest((a.password or "").encode(), PASSWORD.encode()):
+    if not a or not valid(a.username or "", a.password or ""):
         return Response("Login required", 401, {"WWW-Authenticate": 'Basic realm="WhatsApp Archive"'})
 
-def folder(name):
-    if name != Path(name).name or name.startswith(".") or not (IMPORT / name).is_dir():
+def folder(name, root=IMPORT):
+    if name != Path(name).name or name.startswith(".") or not (root / name).is_dir():
         abort(404)
-    return IMPORT / name
+    return root / name
+
+def merged(name):
+    f = LIB / name / "merged.json"
+    return json.loads(f.read_text()) if f.is_file() else None
 
 def run(cmd, key=None, cwd=None):
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, errors="replace")
@@ -91,9 +109,12 @@ def sw(): return app.send_static_file("sw.js")
 
 @app.get("/api/backups")
 def backups():
-    IMPORT.mkdir(parents=True, exist_ok=True)
-    return jsonify([{"name": p.name, "ready": (LIB / p.name / "view.db").is_file(), "status": status.get(p.name, "")}
-        for p in sorted(IMPORT.iterdir()) if (p / "Databases/msgstore.db.crypt15").is_file()])
+    IMPORT.mkdir(parents=True, exist_ok=True); LIB.mkdir(parents=True, exist_ok=True)
+    names = {p.name for p in IMPORT.iterdir() if (p / "Databases/msgstore.db.crypt15").is_file()}
+    names |= {p.name for p in LIB.iterdir() if merged(p.name)} | set(status)
+    into = {src: n for n in sorted(names) if (m := merged(n)) and m["verified"] for src in m["sources"]}
+    return jsonify([{"name": n, "ready": (LIB / n / "view.db").is_file(), "status": status.get(n, ""),
+                     "merged": merged(n), "into": into.get(n)} for n in sorted(names)])
 
 @app.post("/api/import")
 def start():
@@ -108,8 +129,7 @@ def start():
     return jsonify(ok=True)
 
 def query(name, sql, args=()):
-    folder(name)
-    path = LIB / name / "view.db"
+    path = folder(name, LIB) / "view.db"
     if not path.is_file(): abort(404)
     db = sqlite3.connect(path); db.row_factory = sqlite3.Row
     db.create_function("has", 2, lambda t, q: q in (t or "").casefold())
@@ -141,4 +161,110 @@ def search(name):
 @app.get("/media/<name>/<path:file>")
 def media(name, file):
     if not file.startswith("Media/"): abort(404)
-    return send_from_directory(folder(name), file)
+    return send_from_directory(folder(name, LIB if merged(name) else IMPORT), file)
+
+@app.get("/api/<name>/info/<int:chat>")
+def info(name, chat):
+    q = lambda sql: query(name, sql, (chat,))
+    return jsonify(
+        total=q("SELECT count(*) c FROM msg WHERE chat=?")[0]["c"],
+        members=[r["sender"] for r in q("SELECT DISTINCT sender FROM msg WHERE chat=? AND me=0 AND sender IS NOT NULL ORDER BY 1")],
+        files=q("SELECT n,file,mime FROM msg WHERE chat=? AND file IS NOT NULL ORDER BY n DESC"),
+        links=q("SELECT n,text FROM msg WHERE chat=? AND text LIKE '%http%' ORDER BY n DESC"))
+
+@app.get("/api/settings")
+def settings():
+    return jsonify(user=conf().get("user", request.authorization.username), active=conf().get("active"))
+
+@app.post("/api/active")
+def active():
+    name = request.get_json()["name"]; folder(name, LIB); save(active=name)
+    return jsonify(ok=True)
+
+@app.post("/api/password")
+def password():
+    b = request.get_json()
+    user, new = b.get("user", "").strip(), b.get("password", "")
+    if not valid(request.authorization.username, b.get("current", "")):
+        return jsonify(error="Current password is wrong."), 400
+    if not user or ":" in user or len(new) < 8:
+        return jsonify(error="Enter a username (no colon) and a password of 8+ characters."), 400
+    save(user=user, hash=generate_password_hash(new))
+    return jsonify(ok=True)
+
+def merge(name, sources):
+    try:
+        out = LIB / name
+        out.mkdir(parents=True)
+        db = sqlite3.connect(out / "view.tmp")
+        db.executescript("""CREATE TABLE chat(id INTEGER PRIMARY KEY, name, phone, grp, ts, last);
+          CREATE TABLE msg(n INTEGER PRIMARY KEY, chat, me, ts, sender, text, file, mime, quote, meta);
+          CREATE TEMP TABLE t AS SELECT * FROM msg WHERE 0;""")
+        ids, counts = {}, []
+        newest = sorted(sources, key=lambda n: -query(n, "SELECT max(ts) t FROM chat")[0]["t"])
+        for src in newest:
+            for c in query(src, "SELECT * FROM chat"):
+                key = (c["phone"], c["grp"])
+                if key not in ids:
+                    ids[key] = len(ids)
+                    db.execute("INSERT INTO chat VALUES(?,?,?,?,0,'')", (ids[key], c["name"], *key))
+                elif c["name"] != "+" + c["phone"]:
+                    db.execute("UPDATE chat SET name=? WHERE id=? AND name=?", (c["name"], ids[key], "+" + c["phone"]))
+                rows = query(src, "SELECT * FROM msg WHERE chat=?", (c["id"],))
+                counts.append(len(rows))
+                db.executemany("INSERT INTO t VALUES(NULL,?,:me,:ts,:sender,:text,:file,:mime,:quote,:meta)".replace("?", ":cid"),
+                               [r | {"cid": ids[key]} for r in rows])
+            status[name] = f"Copying media from {src}…"
+            root = LIB / src if merged(src) else IMPORT / src
+            for f in (root / "Media").rglob("*"):
+                dest = out / f.relative_to(root)
+                if f.is_file() and not dest.exists():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    try: os.link(f, dest)  # no extra disk space; survives deleting the original
+                    except OSError: shutil.copy2(f, dest)
+        status[name] = "Removing duplicates…"
+        db.executescript("""CREATE INDEX temp.ti ON t(chat,ts,me);
+          DELETE FROM t WHERE file IS NULL AND mime IS NOT NULL AND EXISTS
+            (SELECT 1 FROM t f WHERE f.chat=t.chat AND f.ts=t.ts AND f.me=t.me AND f.file IS NOT NULL);
+          INSERT INTO msg(chat,me,ts,sender,text,file,mime,quote,meta)
+            SELECT chat,me,ts,max(sender),text,file,max(mime),max(quote),meta FROM t
+            GROUP BY chat,me,ts,text,file,meta ORDER BY chat,ts;
+          CREATE INDEX msg_chat ON msg(chat,n);
+          UPDATE chat SET (ts,last)=(SELECT ts,coalesce(text,'Attachment') FROM msg WHERE chat=chat.id ORDER BY n DESC LIMIT 1);""")
+        total = db.execute("SELECT count(*) FROM msg").fetchone()[0]
+        db.commit(); db.close()
+        (out / "view.tmp").replace(out / "view.db")
+        (out / "merged.json").write_text(json.dumps({"sources": sources, "verified": False,
+            "read": sum(counts), "total": total}))
+        status.pop(name)
+    except Exception as e:
+        status[name] = f"Failed: {e}"
+
+@app.post("/api/merge")
+def start_merge():
+    b = request.get_json()
+    name, sources = b.get("name", "").strip(), list(dict.fromkeys(b.get("sources", [])))
+    if not re.fullmatch(r"[\w -]{1,60}", name) or (IMPORT / name).exists() or (LIB / name).exists() or name in status:
+        return jsonify(error="Choose a new name using letters, numbers, spaces or dashes."), 400
+    if len(sources) < 2 or not all((folder(n, LIB) / "view.db").is_file() for n in sources):
+        return jsonify(error="Select at least two imported backups."), 400
+    status[name] = "Merging…"
+    threading.Thread(target=merge, args=(name, sources), daemon=True).start()
+    return jsonify(ok=True)
+
+@app.post("/api/verify")
+def verify():
+    name = request.get_json()["name"]; m = merged(name) or abort(404)
+    (LIB / name / "merged.json").write_text(json.dumps(m | {"verified": True}))
+    return jsonify(ok=True)
+
+@app.post("/api/delete")
+def delete():
+    name = request.get_json()["name"]
+    if name != Path(name).name or name.startswith(".") or not name:
+        abort(404)
+    if name == conf().get("active") or any(not s.startswith("Failed") for s in status.values()):
+        return jsonify(error="Can't delete the active backup, or while a task is running."), 400
+    for root in (IMPORT, LIB):
+        shutil.rmtree(root / name, ignore_errors=True)
+    return jsonify(ok=True)
