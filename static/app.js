@@ -8,7 +8,8 @@ let backups=[],prefs={},backup,chats=[],chat,groups=false,hits=[],at=0,busy=fals
 const keys={},picked=new Set();
 const sel={db:null,contacts:[],media:[]};
 let users=[];
-let upName='',upNote='',uploading=false,shown=[],pos=0;
+let upName='',upNote='',upFor='',uploading=false,shown=[],pos=0;
+let adding={}; // the existing backup that is getting more files
 const base=()=>'/api/'+encodeURIComponent(backup);
 const mediaUrl=f=>'/media/'+encodeURIComponent(backup)+'/'+f.split('/').map(encodeURIComponent).join('/');
 const day=t=>new Date(t*1000).toLocaleDateString([], {dateStyle:'medium'});
@@ -175,15 +176,15 @@ function send(url,file,onBytes){
     x.send(file);
   });
 }
-async function upload(){
-  const name=upName.trim(),url='/api/upload/'+encodeURIComponent(name);
-  uploading=true;upFrac=0;progress('Preparing…');settings();
+async function upload(to){ // to: an entry from backups, or nothing for the upload card
+  const name=to?to.name:upName.trim(),url='/api/upload/'+encodeURIComponent(name),files=to?adding.sel:sel;
+  uploading=true;upFor=to?to.name:'';upFrac=0;progress('Preparing…');settings();
   let clock;
   try{
     const have=await api(url);
-    if(!sel.db&&!have['Databases/msgstore.db.crypt15'])throw Error('Choose the database file first');
-    const all=[...sel.contacts.map(f=>[place(f),f]),...sel.media];
-    if(sel.db)all.push(['Databases/msgstore.db.crypt15',sel.db]); // last, so a half upload is not listed
+    if(!files.db&&!have['Databases/msgstore.db.crypt15'])throw Error('Choose the database file first');
+    const all=[...files.contacts.map(f=>[place(f),f]),...files.media];
+    if(files.db)all.push(['Databases/msgstore.db.crypt15',files.db]); // last, so a half upload is not listed
     const todo=all.filter(([p,f])=>!(p.startsWith('Media/')&&have[p]===f.size));
     const total=todo.reduce((s,x)=>s+x[1].size,0)||1,start=Date.now();
     let sent=0,now=0,n=0,last=start,waiting=false;
@@ -199,26 +200,27 @@ async function upload(){
       await send(url+'/'+path.split('/').map(encodeURIComponent).join('/'),f,loaded=>{if(loaded>now)last=Date.now();now=loaded;waiting=loaded>=f.size});
       sent+=f.size;now=0;
     }
-    bar(1);sel.db=null;sel.contacts=[];sel.media=[];
-    progress('Upload complete: “'+name+'”. Enter its 64-digit key below and tap Import.');
+    bar(1);files.db=null;files.contacts=[];files.media=[];
+    progress(!to?'Upload complete: “'+name+'”. Enter its 64-digit key below and tap Import.':
+      'Upload complete. Tap '+(to.ready?'Re-index':'Import')+' to include the new files.');
   }catch(e){bar(upFrac||0);progress('Upload stopped: '+e.message+'. Your choices are kept, so you can try again.')}
   clearInterval(clock);uploading=false;upXhr=null;await act(()=>{});
 }
-function chooseDb(files){
+function chooseDb(files,to=sel){
   const f=files[0];
   if(!f.name.endsWith('.crypt15')||f.name.startsWith('wa.db'))return alert('Choose the msgstore .crypt15 file.');
-  sel.db=f;
+  to.db=f;
 }
-function chooseContacts(files){
+function chooseContacts(files,to=sel){
   const found=files.filter(place).filter(f=>['wa.db.crypt15','contacts.vcf'].includes(f.name));
   if(!found.length)return alert('Choose wa.db.crypt15 or contacts.vcf.');
-  sel.contacts=found;
+  to.contacts=found;
 }
-function chooseMedia(files){
-  if(files.length===1&&files[0].name.toLowerCase().endsWith('.zip'))return sel.media=[['media.zip',files[0]]];
+function chooseMedia(files,to=sel){
+  if(files.length===1&&files[0].name.toLowerCase().endsWith('.zip'))return to.media=[['media.zip',files[0]]];
   const found=files.map(f=>[place(f),f]).filter(x=>x[0]?.startsWith('Media/'));
   if(!found.length)return alert('Choose the Media folder, or a .zip of it.');
-  sel.media=found;
+  to.media=found;
 }
 function chooseAll(files){
   const db=files.find(f=>f.name==='msgstore.db.crypt15'),contacts=files.filter(f=>['wa.db.crypt15','contacts.vcf'].includes(f.name));
@@ -227,53 +229,73 @@ function chooseAll(files){
   sel.db=db;sel.contacts=contacts;sel.media=media;
 }
 onbeforeunload=e=>{if(uploading)e.preventDefault()};
-function uploadCard(){
-  const pick=(text,done,folder,multiple=true)=>{
-    const input=el('input');input.type='file';input.multiple=multiple;input.webkitdirectory=folder;input.hidden=true;
-    input.onchange=()=>{if(input.files.length){done([...input.files]);settings()}};
-    const b=btn(text,()=>input.click(),'btn tonal');b.disabled=uploading;return node('span','',b,input);
-  };
-  const slot=(title,chosen,...buttons)=>node('div','',el('b',title),el('div',chosen||'Nothing chosen','pad'),node('div','actions',...buttons));
-  const go=btn('Upload',upload);
-  const ready=()=>go.disabled=uploading||!upName.trim()||!(sel.db||backups.some(b=>b.label===upName.trim()&&!b.owner&&!b.merged));
-  const name=field('Backup name, for example phone-december','text',upName);name.oninput=()=>{upName=name.value;ready()};ready();
+function pick(text,done,folder,multiple=true){
+  const input=el('input');input.type='file';input.multiple=multiple;input.webkitdirectory=folder;input.hidden=true;
+  input.onchange=()=>{if(input.files.length){done([...input.files]);settings()}};
+  const b=btn(text,()=>input.click(),'btn tonal');b.disabled=uploading;return node('span','',b,input);
+}
+const slot=(title,chosen,...buttons)=>node('div','',el('b',title),el('div',chosen||'Nothing chosen','pad'),node('div','actions',...buttons));
+const names=files=>files.map(f=>f.name).join(', ');
+const mediaNames=media=>media[0]?.[0]==='media.zip'?media[0][1].name:media.length&&media.length+' files';
+function meters(){
   const meter=el('progress');meter.id='upbar';meter.max=1;if(upFrac!==null)meter.value=upFrac;meter.hidden=!upNote&&!uploading;
   const note=el('div',upNote,'flag');note.id='upnote';note.hidden=!upNote&&!uploading;
-  const zipped=sel.media[0]?.[0]==='media.zip';
+  return [meter,note];
+}
+const cancel=()=>btn('Cancel upload',()=>upXhr?.abort(),'btn tonal');
+function addBox(b){
+  const s=adding.sel,mine=uploading&&upFor===b.name,h=b.has;
+  const go=btn('Upload files',()=>upload(b));go.disabled=uploading||!(s.db||s.contacts.length||s.media.length);
+  const found=[h.wa&&'wa.db.crypt15',h.vcf&&'contacts.vcf'].filter(Boolean).join(', ');
+  return node('div','add',
+    slot('Contacts: '+(found?'has '+found:'none yet'),names(s.contacts),pick('Choose contacts',f=>chooseContacts(f,s),false)),
+    slot('Media: '+(h.media?'already added, new files are merged in':'none yet'),mediaNames(s.media),
+      pick('Choose Media folder',f=>chooseMedia(f,s),true),pick('Choose Media zip',f=>chooseMedia(f,s),false,false)),
+    slot('Newer message database (replaces the current one)',s.db?.name,pick('Choose database',f=>chooseDb(f,s),false,false)),
+    node('div','actions',go,mine?cancel():!uploading&&btn('Close',()=>{adding={};if(upFor===b.name)upNote='';settings()},'btn tonal')),
+    ...(upFor===b.name?meters():[]));
+}
+function uploadCard(){
+  const go=btn('Upload',()=>upload());
+  const ready=()=>go.disabled=uploading||!upName.trim()||!(sel.db||backups.some(b=>b.label===upName.trim()&&!b.owner&&!b.merged));
+  const name=field('Backup name, for example phone-december','text',upName);name.oninput=()=>{upName=name.value;ready()};ready();
   return card(el('h2','Upload a backup'),name,
     slot('1. Message database (required)',sel.db?.name,pick('Choose database',chooseDb,false,false)),
-    slot('2. Contacts (optional): wa.db.crypt15 or contacts.vcf',sel.contacts.map(f=>f.name).join(', '),pick('Choose contacts',chooseContacts,false)),
-    slot('3. Media (optional)',zipped?sel.media[0][1].name:sel.media.length&&sel.media.length+' files',pick('Choose Media folder',chooseMedia,true),pick('Choose Media zip',chooseMedia,false,false)),
+    slot('2. Contacts (optional): wa.db.crypt15 or contacts.vcf',names(sel.contacts),pick('Choose contacts',chooseContacts,false)),
+    slot('3. Media (optional)',mediaNames(sel.media),pick('Choose Media folder',chooseMedia,true),pick('Choose Media zip',chooseMedia,false,false)),
     el('small','Have the whole WhatsApp folder? This fills all three at once.'),
-    node('div','actions',pick('Choose WhatsApp folder',chooseAll,true),go,uploading&&btn('Cancel upload',()=>upXhr?.abort(),'btn tonal')),meter,note);
+    node('div','actions',pick('Choose WhatsApp folder',chooseAll,true),go,uploading&&!upFor&&cancel()),...(upFor?[]:meters()));
 }
 const card=(...k)=>node('div','card',...k);
 const field=(ph,type='text',value='')=>{const i=el('input');i.placeholder=ph;i.type=type;i.value=value;i.setAttribute('aria-label',ph);return i};
 const choice=(type,text,checked,fn)=>{const i=field(text,type);i.checked=checked;i.name=type;i.onchange=()=>fn(i.checked);return node('label','',i,text)};
 async function act(fn){try{await fn();await load()}catch(e){alert(e.message)}settings()}
 function backupCard(b){
-  const m=b.merged,running=b.status&&!b.status.startsWith('Failed');
-  const key=field('64-digit key','password',keys[b.name]||'');key.oninput=()=>keys[b.name]=key.value;
+  const m=b.merged,running=b.status&&!b.status.startsWith('Failed'),receiving=uploading&&upFor===b.name;
+  const key=field(b.needs_key?'64-digit key':'64-digit key (not needed to re-index)','password',keys[b.name]||'');key.oninput=()=>keys[b.name]=key.value;
   return card(el('h2',b.label+(b.owner?' ('+b.owner+')':'')),
     b.name===backup&&el('div','✓ Main archive (under review)','flag'),
     !b.ready&&el('small','Import it before it can be the main archive.'),
     b.ready&&choice('checkbox','Select for merge',picked.has(b.name),on=>on?picked.add(b.name):picked.delete(b.name)),
     b.status&&el('div',b.status,'flag'),
+    b.changed&&!running&&el('div','Files were added since the last index. Re-index to show them.'+(b.needs_key?' Enter the key first.':''),'flag'),
     b.into&&el('div','Merged into “'+b.into+'”. Safe to delete.','flag'),
     m&&el('div','Merged from '+m.sources.join(', ')+'. '+m.total+' unique messages from '+m.read+' read. '+(m.verified?'Verified.':'Browse it, then mark it verified.'),'flag'),
     !m&&!running&&key,
     node('div','actions',
-      !m&&!running&&btn(b.ready?'Re-import':'Import',()=>act(()=>post('/api/import',{name:b.name,key:key.value}))),
+      !m&&!running&&!receiving&&btn(b.ready?'Re-index':'Import',()=>act(()=>post('/api/import',{name:b.name,key:key.value}))),
       m&&!m.verified&&btn('Mark verified',()=>act(()=>post('/api/verify',{name:b.name}))),
       b.ready&&b.name!==backup&&btn('Set as main',()=>act(()=>post('/api/active',{name:b.name}))),
+      !m&&!running&&!uploading&&adding.id!==b.name&&btn('Add files',()=>{adding={id:b.name,sel:{db:null,contacts:[],media:[]}};upNote='';settings()},'btn tonal'),
       !running&&!uploading&&btn('Rename',()=>{renaming={id:b.name,value:b.label};settings()},'btn tonal'),
-      !running&&!uploading&&btn('Delete',()=>confirm('Permanently delete “'+b.label+'”, including its original files and media?')&&act(()=>post('/api/delete',{name:b.name})),'btn tonal')),
-    renaming.id===b.name&&renameBox(b));
+      !running&&!uploading&&btn('Delete',()=>confirm('Permanently delete “'+b.label+'”, including its original files and media?')&&act(async()=>{await post('/api/delete',{name:b.name});adding={}}),'btn tonal')),
+    renaming.id===b.name&&renameBox(b),
+    adding.id===b.name&&!m&&!running&&addBox(b));
 }
 function renameBox(b){
   const input=field('New name','text',renaming.value);input.oninput=()=>renaming.value=input.value;
   return node('div','actions',input,
-    btn('Save name',()=>act(async()=>{await post('/api/rename',{name:b.name,to:input.value});renaming={};picked.delete(b.name);delete keys[b.name]})),
+    btn('Save name',()=>act(async()=>{await post('/api/rename',{name:b.name,to:input.value});renaming={};adding={};picked.delete(b.name);delete keys[b.name]})),
     btn('Cancel',()=>{renaming={};settings()},'btn tonal'));
 }
 function helpCard(){
@@ -281,7 +303,7 @@ function helpCard(){
   const d=node('details','card',el('summary','Help: how to get your WhatsApp backup (Android)'),
     step('1. Create the .crypt15 backup','In WhatsApp open Settings, Chats, Chat backup, End-to-end encrypted backup.','Choose the 64-digit key, not a password. Save the key somewhere safe.','Tap Back up. You need msgstore.db.crypt15; older .crypt14 files do not work.'),
     step('2. Find the files on your phone','Folder: Android/media/com.whatsapp/WhatsApp','Messages: Databases/msgstore.db.crypt15','Contacts (optional): Backups/wa.db.crypt15','Photos, videos, voice notes and documents: the Media folder','Copy them to a computer by USB cable if your phone browser cannot select them.'),
-    step('3. Upload and import','Upload them below, or copy them by hand into '+prefs.folder+'/<backup name>/ keeping the folder names.','Enter the 64-digit key and tap Import. The key is not saved.'),
+    step('3. Upload and import','Upload them below, or copy them by hand into '+prefs.folder+'/<backup name>/ keeping the folder names.','Enter the 64-digit key and tap Import. The key is not saved.','Contacts and media can be added later: tap Add files on the backup, then Re-index.'),
     step('Contact names (optional)','You can also export Google Contacts as a .vcf file named contacts.vcf.','Numbers saved without a country code are treated as +972.'));
   return d;
 }

@@ -109,17 +109,35 @@ def convert(source, target):
                    jid.endswith("@g.us"), rows[-1][2], rows[-1][4] or "Attachment"))
     db.commit(); db.close()
 
+ENCRYPTED = (("Databases/msgstore.db.crypt15", "msgstore.db"), ("Backups/wa.db.crypt15", "wa.db"))
+
+def needs_key(name):
+    """True if there is an encrypted file that has not been decrypted since it arrived."""
+    src, lib = in_dir(name), lib_dir(name)
+    if not (lib / "msgstore.db").is_file(): return True
+    # ctime, because copying by hand (rsync -a) keeps the old modification time
+    return any((src / enc).is_file() and (not (lib / out).is_file() or (src / enc).stat().st_ctime > (lib / out).stat().st_mtime)
+               for enc, out in ENCRYPTED)
+
+def contents(name):
+    src, media = in_dir(name), in_dir(name) / "Media"
+    return {"wa": (src / "Backups/wa.db.crypt15").is_file(), "vcf": (src / "contacts.vcf").is_file(),
+            "media": media.is_dir() and any(media.iterdir())}
+
 def build(name, key):
     try:
         src, lib = in_dir(name), lib_dir(name)
         new = lib / "html.new"
         shutil.rmtree(new, ignore_errors=True)
         lib.mkdir(parents=True, exist_ok=True)
-        status[name] = "Decrypting…"
-        for enc, out in (("Databases/msgstore.db.crypt15", "msgstore.db"), ("Backups/wa.db.crypt15", "wa.db")):
-            if (src / enc).is_file():
-                (lib / out).unlink(missing_ok=True)
-                run(["wadecrypt", key, str(src / enc), str(lib / out)], key)
+        if key:  # without one, the databases decrypted last time are used again
+            status[name] = "Decrypting…"
+            for enc, out in ENCRYPTED:
+                if (src / enc).is_file():
+                    part = lib / (out + ".part")  # a wrong key leaves the last good copy alone
+                    part.unlink(missing_ok=True)
+                    run(["wadecrypt", key, str(src / enc), str(part)], key)
+                    part.replace(lib / out)
         status[name] = "Reading chats and media (this can take a long time)…"
         # An existing folder of this name stops the exporter copying all the media
         (new / src.name).mkdir(parents=True)
@@ -134,6 +152,7 @@ def build(name, key):
         (lib / "view.tmp").replace(lib / "view.db")
         shutil.rmtree(new, ignore_errors=True)
         shutil.rmtree(lib / "html", ignore_errors=True)
+        (lib / "changed").unlink(missing_ok=True)
         status.pop(name)
     except Exception as e:
         status[name] = f"Failed: {e}"
@@ -158,7 +177,9 @@ def backups():
         into = {s: n for n, m in info.items() if m and m["verified"] for s in m["sources"]}
         found += [{"name": f"{uid}:{n}", "label": n, "owner": None if uid == g.uid else u["name"],
                    "ready": (libs / n / "view.db").is_file(), "status": status.get(f"{uid}:{n}", ""),
-                   "merged": m, "into": into.get(n)} for n, m in info.items()]
+                   "merged": m, "into": into.get(n), "has": contents(f"{uid}:{n}"),
+                   "changed": (libs / n / "changed").is_file(), "needs_key": needs_key(f"{uid}:{n}")}
+                  for n, m in info.items()]
     return jsonify(sorted(found, key=lambda b: b["owner"] or ""))
 
 def upload_folder(name):
@@ -195,12 +216,16 @@ def upload(name, file):
     allowed = file in ("media.zip", "Databases/msgstore.db.crypt15", "Backups/wa.db.crypt15", "contacts.vcf") or file.startswith("Media/")
     if not allowed or "\\" in file or any(p in ("", ".", "..") for p in file.split("/")):
         abort(400)
+    if not status.get(name, "Failed").startswith("Failed"):
+        return jsonify(error="This backup is being indexed. Try again when it finishes."), 409
     dest = upload_folder(name) / file
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     with part.open("wb") as f:
         shutil.copyfileobj(request.stream, f, 1 << 20)
     part.replace(dest)
+    if (lib_dir(name) / "view.db").is_file():
+        (lib_dir(name) / "changed").touch()  # the index is now behind the files
     if file == "media.zip":
         try:
             count = unzip_media(dest, dest.parent)
@@ -217,8 +242,10 @@ def start():
     body = request.get_json()
     name, key = own(body.get("name", "")), re.sub(r"\s", "", body.get("key", ""))
     folder(name)
-    if not re.fullmatch(r"[0-9a-fA-F]{64}", key):
+    if key and not re.fullmatch(r"[0-9a-fA-F]{64}", key):
         return jsonify(error="The key must be 64 characters (0-9, a-f)."), 400
+    if not key and needs_key(name):
+        return jsonify(error="Enter the 64-digit key. It is needed to decrypt new database files."), 400
     if status.get(name, "Failed").startswith("Failed"):
         status[name] = "Starting…"
         threading.Thread(target=build, args=(name, key), daemon=True).start()

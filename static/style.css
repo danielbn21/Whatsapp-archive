@@ -43,6 +43,7 @@ body.viewer #viewer{display:flex;position:fixed;inset:0;z-index:3;background:#00
 .card input:not([type=radio],[type=checkbox]){border:1px solid var(--dim);background:none;padding:12px;flex:none}
 .actions{display:flex;gap:8px;flex-wrap:wrap}.btn{padding:9px 22px;border-radius:20px;background:var(--accent);color:var(--on);font-weight:600}.btn.tonal{background:var(--tonal);color:var(--fg)}
 .flag{background:var(--tonal);border-radius:8px;padding:8px 12px}
+.add{display:flex;flex-direction:column;gap:10px;border-top:1px solid var(--line);padding-top:12px}
 #back{display:none}
 @media(max-width:800px){aside{width:100%}main{display:none}body.open aside{display:none}body.open main{display:flex}#back{display:block}body.info main{display:none}body.info #info{width:100%}}
 details ul{margin:4px 0;padding-inline-start:20px}summary{cursor:pointer;font-weight:600}
