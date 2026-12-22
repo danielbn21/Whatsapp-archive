@@ -33,6 +33,12 @@ On the server it is at http://localhost:8000. Any username works with your passw
 Choose the backup, enter the key, tap **Import**. It runs in the background. The key is not saved.
 Importing needs internet access once, to download the page styling.
 
+### Adding files later
+You can import the database alone first. Afterwards open Settings, tap **Add files** on that backup,
+upload contacts or media (folder or zip), then tap **Re-index**. The key is only needed again if you
+added a database file (`msgstore.db.crypt15` or `wa.db.crypt15`). Merged backups can't take files:
+add them to one of the original backups and merge again.
+
 ## 4. HTTPS
 Point your own tunnel or reverse proxy at port 8000 on this server.
 Installing as an app needs HTTPS. Do not forward port 8000 to the internet directly.
@@ -42,7 +48,7 @@ iPhone: Safari > Share > Add to Home Screen. Android/desktop Chrome: Install app
 
 ## Updating the tools
 Change the exporter version in `Dockerfile`, then run `docker compose build --no-cache` and `docker compose up -d`.
-Press Re-import to rebuild the pages.
+Press Re-index to rebuild the pages.
 
 ## Safety and problems
 - Keep your original files elsewhere. `data/library` holds your **unencrypted** messages.
@@ -53,7 +59,7 @@ Press Re-import to rebuild the pages.
 
 ## Contact names
 Export your contacts from Google Contacts as a `.vcf` file and save it as
-`data/import/<backup>/contacts.vcf`, then press Re-import. Numbers saved without
+`data/import/<backup>/contacts.vcf`, then press Re-index. Numbers saved without
 a country code are treated as +972.
 
 ## Acknowledgements
